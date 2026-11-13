@@ -1665,9 +1665,15 @@ class LLMService:
             # generate sql
             # ========= 【改造标记 QUERY-PLAN】↓ Phase 4：SQL 生成前解析 Query Plan（纯旁路，模块内全兜底、失败返回 None 不阻断） =========
             self.query_plan = build_query_plan(self, _session)
+            # 问题25 方案（2026-11-12）：低置信与一致性告警均走 query-plan-hint（字段各自可选）
+            _plan_hint: dict = {'type': 'query-plan-hint'}
             if is_low_confidence(self.query_plan):
-                yield 'data:' + orjson.dumps({'type': 'query-plan-hint',
-                                              'confidence': round(self.query_plan.confidence.metric_confidence, 4)}).decode() + '\n\n'
+                _plan_hint['confidence'] = round(self.query_plan.confidence.metric_confidence, 4)
+            _plan_warns = getattr(self, 'plan_consistency_warnings', None) or []
+            if _plan_warns:
+                _plan_hint['warnings'] = _plan_warns
+            if 'confidence' in _plan_hint or 'warnings' in _plan_hint:
+                yield 'data:' + orjson.dumps(_plan_hint).decode() + '\n\n'
             # ========= 【改造标记 QUERY-PLAN】↑ 插桩结束 =========
             # ========= 【改造标记 DSL-COMPILE】↓ Phase 5：SQL 生成分流（编译轨成功=合成 answer 替换 full_sql_text；失败=None 走原 generate_sql） =========
             dsl_answer = compile_plan_to_answer(self, _session, self.query_plan)

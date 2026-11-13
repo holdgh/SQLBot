@@ -228,7 +228,10 @@ const sendMessage = async () => {
                 }
                 break
               case 'query-plan-hint':
-                currentRecord.query_plan_hint = { confidence: data.confidence }
+                currentRecord.query_plan_hint = {
+                  ...(data.confidence !== undefined ? { confidence: data.confidence } : {}),
+                  ...(data.warnings?.length ? { warnings: data.warnings } : {}),
+                }
                 _currentChat.value.records[index.value].query_plan_hint =
                   currentRecord.query_plan_hint
                 break
@@ -299,8 +302,12 @@ defineExpose({ sendMessage, index: () => index.value, stop })
 
 <template>
   <BaseAnswer v-if="message" :message="message" :reasoning-name="reasoningName" :loading="_loading">
-    <div v-if="planHint" class="plan-hint">
-      {{ t('chat.plan.low_confidence', [Math.round(planHint.confidence * 100)]) }}
+    <div v-if="planHint?.confidence !== undefined" class="plan-hint">
+      {{ t('chat.plan.low_confidence', [Math.round((planHint.confidence ?? 0) * 100)]) }}
+    </div>
+    <div v-if="planHint?.warnings?.length" class="plan-hint">
+      <div class="hint-title">{{ t('chat.plan.consistency_warning') }}</div>
+      <div v-for="(w, i) in planHint.warnings" :key="i">{{ w }}</div>
     </div>
     <ChartBlock
       v-model:show-label="showLabel"

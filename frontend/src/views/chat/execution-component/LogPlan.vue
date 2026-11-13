@@ -33,6 +33,8 @@ const payload = computed(() => {
 
 const plan = computed(() => payload.value.plan ?? {})
 const failed = computed(() => payload.value.status !== 'ok')
+// 问题25 方案（2026-11-12）：一致性后校验告警（重试后仍错才落此字段）
+const warnings = computed(() => (payload.value.consistency_warnings as string[]) ?? [])
 const hasCalculation = computed(() => {
   const calc = plan.value.calculation
   return !!calc && (calc.type !== 'none' || !!calc.expr)
@@ -112,6 +114,13 @@ const fmtValue = (v: any) => (typeof v === 'string' ? v : JSON.stringify(v))
             {{ t('chat.plan.recall_gap') }} {{ pct(plan.confidence.signals.recall_gap) }} ·
             {{ t('chat.plan.hit_factor') }} {{ pct(plan.confidence.signals.hit_factor) }}
           </div>
+        </div>
+      </div>
+
+      <div v-if="warnings.length" class="ambiguity">
+        <div class="inner-title">{{ t('chat.plan.consistency_warning') }}</div>
+        <div class="inner-value">
+          <div v-for="(w, index) in warnings" :key="index" class="inner-item">{{ w }}</div>
         </div>
       </div>
 

@@ -887,6 +887,7 @@
       "hit_factor": "Hit factor",
       "need_clarification": "Needs clarification (ambiguous)",
       "low_confidence": "Low query plan confidence ({0}%). The answer may not match your intent; please verify the intent or add a time range",
+      "consistency_warning": "Query plan consistency warning",
       "type": {
         "aggregate": "Aggregate",
         "detail": "Detail",

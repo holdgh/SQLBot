@@ -887,6 +887,7 @@
       "hit_factor": "命中因子",
       "need_clarification": "需澄清（存在歧义）",
       "low_confidence": "查询计划置信度较低（{0}%），答案可能与预期不符，建议核对查询意图或补充时间范围",
+      "consistency_warning": "查询计划一致性告警",
       "type": {
         "aggregate": "聚合",
         "detail": "明细",

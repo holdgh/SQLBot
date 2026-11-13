@@ -36,6 +36,8 @@ QUERY_PLAN_SYSTEM_PROMPT = """你是查询理解器：把用户问题解析为 Q
 
 歧义触发规则（need_clarification=true）：问题用词可指多个业务对象；时间范围无法从问题确定；参考指标有多个且语义接近无法判断用户要哪个。
 
+【一致性硬规则】（违反即为错误输出）：time_range.previous 非空时 query_type 必须为 compare；calculation.type 为 yoy/qoq/growth 时 query_type 必须为 compare 且 time_range 必须含 previous。
+
 【术语与业务规则强约束】输入若含 [术语]、[自定义提示词] 段：它们为优先信息，作用于 plan 所有相关字段，优先于你的常识推断——指标/维度名对齐术语规范称谓；集合词与业务概念按术语定义在 filters 展开为具体值；时间术语按定义展开 time_range；口径与计算语义落到 aggregation/calculation。自定义提示词中的业务规则（季度换算、当月累加、口径特例）必须反映到 time_range/calculation/filters。
 今天日期：{today}（用于推算时间窗起止）。"""
 
@@ -72,6 +74,26 @@ def _calc_confidence(llm_self: float, metric_candidates: list) -> tuple[float, d
         'recall_gap': round(recall_gap, 4),
         'hit_factor': hit_factor,
     }
+
+
+def _validate_consistency(plan: QueryPlan) -> list[str]:
+    """问题25 方案（2026-11-12 拍板）：代码规则校验 plan 字段矛盾，返回异常描述列表（空=通过）。
+
+    首期仅 R1/R2（有实证）；R3（rank 联动）缓做。纯函数、不碰库，可零 LLM 单测。
+    """
+    warns: list[str] = []
+    has_prev = plan.time_range is not None and plan.time_range.previous is not None
+    if has_prev and plan.query_type != 'compare':
+        warns.append(
+            f'time_range.previous 非空（{plan.time_range.previous.start}~{plan.time_range.previous.end}）'
+            f'但 query_type={plan.query_type}：有对比期必须为 compare')
+    calc = plan.calculation.type if plan.calculation else 'none'
+    if calc in ('yoy', 'qoq', 'growth'):
+        if plan.query_type != 'compare':
+            warns.append(f'calculation={calc} 但 query_type={plan.query_type}：对比类计算必须为 compare')
+        if not has_prev:
+            warns.append(f'calculation={calc} 但 time_range.previous 缺失：对比类计算必须有对比期')
+    return warns
 
 
 def build_query_plan(service, _session) -> QueryPlan | None:
@@ -129,6 +151,32 @@ def build_query_plan(service, _session) -> QueryPlan | None:
                 'signals': ConfidenceSignals(**signal_vals),
             }),
         })
+        # ========= 问题25 方案（2026-11-12 拍板）：一致性后校验 → 反馈式重生成 1 次 → 仍错告警放行 =========
+        warnings = _validate_consistency(plan)
+        if warnings:
+            retry_messages = messages + [HumanPromptMessage(content=(
+                f'你上一次输出的 Query Plan：\n{full_text}\n\n'
+                f'存在以下问题：{"；".join(warnings)}。\n'
+                '请修正这些问题后重新输出完整的 Query Plan JSON（只输出 JSON）。'))]
+            try:
+                retry_text, retry_reasoning = _collect_stream(
+                    service.llm.stream(retry_messages), token_usage)
+                retry_raw = orjson.loads(extract_nested_json(retry_text))
+                retry_validated = QueryPlan.model_validate(retry_raw)
+                retry_llm_self = ((retry_raw.get('confidence') or {}).get('metric_confidence')) or 0.0
+                retry_conf, retry_sig = _calc_confidence(retry_llm_self, metric_candidates)
+                plan = retry_validated.model_copy(update={
+                    'confidence': retry_validated.confidence.model_copy(update={
+                        'metric_confidence': retry_conf,
+                        'signals': ConfidenceSignals(**retry_sig),
+                    }),
+                })
+                warnings = _validate_consistency(plan)  # 自愈→[]；仍错→新 warnings
+                full_text, reasoning = retry_text, retry_reasoning
+            except Exception as e:  # noqa: BLE001  重试失败保持首次 plan+warnings，不阻断
+                SQLBotLogUtil.error(f'[QUERY-PLAN] consistency retry failed: {e}', exc_info=True)
+        service.plan_consistency_warnings = warnings
+        # ========= 问题25 校验段结束 =========
     except ValidationError as e:
         error_msg = f'plan schema validation failed: {e.errors()[:3]}'
     except Exception as e:  # noqa: BLE001
@@ -138,7 +186,11 @@ def build_query_plan(service, _session) -> QueryPlan | None:
             SQLBotLogUtil.error(f'[QUERY-PLAN] {error_msg}', exc_info=True)
             content = orjson.dumps({'status': 'failed', 'error': error_msg[:500]}).decode()
         else:
-            content = orjson.dumps({'status': 'ok', 'plan': plan.model_dump(mode='json')}).decode()
+            payload = {'status': 'ok', 'plan': plan.model_dump(mode='json')}
+            _warns = getattr(service, 'plan_consistency_warnings', None) or []
+            if _warns:
+                payload['consistency_warnings'] = _warns
+            content = orjson.dumps(payload).decode()
         end_log(session=_session, log=log,
                 full_message=[{'type': 'ai', 'content': content}],
                 reasoning_content=reasoning, token_usage=token_usage)
