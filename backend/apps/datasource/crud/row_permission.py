@@ -24,27 +24,73 @@ def _escape_sql_value(value: str) -> str:
     return escaped
 
 
+# ========= 【改造标记 P0-1】↓ 第三层 fail-open 修复：transFilterTree 三态 verdict 分流（2026-11-13 拍板） =========
 def transFilterTree(session: SessionDep, current_user: CurrentUser, tree_list: List[any],
-                    ds: CoreDatasource) -> str | None:
+                    ds: CoreDatasource) -> tuple[str | None, str]:
+    """求值行权限规则树（同一表的多规则恒 AND）→ (where 片段, verdict)。
+
+    P0-1 第三层修复（2026-11-13 拍板）：三态求值替代静默跳过——
+    - str  ：正常条件片段；
+    - False：规则求值恒假（用户无该变量值/值交集空/超限）→ verdict 'deny'，调用方按「无权限」反馈，不告警；
+    - None ：引用失效（字段/系统变量不存在、配置结构非法）→ verdict 'fault'，调用方按故障拒答 + 管理员告警。
+    verdict: 'ok' 正常有条件 | 'empty' 无有效规则 | 'deny' 求值恒假 | 'fault' 引用失效。
+    """
     if tree_list is None:
-        return None
+        return '', 'empty'
     res: List[str] = []
+    fault = False
+    deny = False
     for dto in tree_list:
         tree = dto.tree
         if tree is None:
             continue
-        tree_exp = transTreeToWhere(session, current_user, tree, ds)
-        if tree_exp is not None:
+        try:
+            tree_exp = transTreeToWhere(session, current_user, tree, ds)
+        except Exception as e:  # noqa: BLE001  # 求值异常按配置故障处理（fail-closed），不再向上崩溃或静默放行
+            from common.utils.utils import SQLBotLogUtil
+            SQLBotLogUtil.error(f'[ROW-PERMISSION] rule evaluation error: {e}', exc_info=True)
+            fault = True
+            continue
+        if tree_exp is None:
+            fault = True
+        elif tree_exp is False:
+            deny = True
+        elif tree_exp == '':
+            continue
+        else:
             res.append(tree_exp)
-    return " AND ".join(res)
+    if fault:
+        return None, 'fault'
+    if deny:
+        return None, 'deny'
+    if not res:
+        return '', 'empty'
+    return " AND ".join(res), 'ok'
+# ---- 旧代码注释保留（P0-1 前原实现，禁止删除）----
+# def transFilterTree(session: SessionDep, current_user: CurrentUser, tree_list: List[any],
+#                     ds: CoreDatasource) -> str | None:
+#     if tree_list is None:
+#         return None
+#     res: List[str] = []
+#     for dto in tree_list:
+#         tree = dto.tree
+#         if tree is None:
+#             continue
+#         tree_exp = transTreeToWhere(session, current_user, tree, ds)
+#         if tree_exp is not None:
+#             res.append(tree_exp)
+#     return " AND ".join(res)
+# ========= 【改造标记 P0-1】↑ transFilterTree 三态改造结束 =========
 
 
 _VALID_LOGIC_OPS = {"AND", "OR"}
 
 
-def transTreeToWhere(session: SessionDep, current_user: CurrentUser, tree: any, ds: CoreDatasource) -> str | None:
+# ========= 【改造标记 P0-1】↓ transTreeToWhere 三值聚合（AND 含假→假 / OR 剔假 / 故障上抛） =========
+def transTreeToWhere(session: SessionDep, current_user: CurrentUser, tree: any, ds: CoreDatasource) -> str | bool | None:
+    """规则子树 → 片段三态：str=正常片段（含空串=空树无贡献）、False=子树恒假、None=引用失效（故障）。"""
     if tree is None:
-        return None
+        return ''
     logic = tree['logic']
     # Validate the logic operator to prevent injection via this field
     if logic.upper() not in _VALID_LOGIC_OPS:
@@ -52,6 +98,7 @@ def transTreeToWhere(session: SessionDep, current_user: CurrentUser, tree: any, 
 
     items = tree['items']
     list: List[str] = []
+    has_false = False
     if items is not None:
         for item in items:
             exp: str = None
@@ -59,17 +106,62 @@ def transTreeToWhere(session: SessionDep, current_user: CurrentUser, tree: any, 
                 exp = transTreeItem(session, current_user, item, ds)
             elif item['type'] == 'tree':
                 exp = transTreeToWhere(session, current_user, item['sub_tree'], ds)
+            else:
+                return None  # 未知节点类型：配置故障
 
-            if exp is not None:
-                list.append(exp)
-    return '(' + f' {logic} '.join(list) + ')' if len(list) > 0 else None
+            if exp is None:
+                return None  # 子级引用失效 → 整树故障（fail-closed，不再静默跳过）
+            if exp is False:
+                has_false = True  # 三值聚合：求值假按逻辑符参与聚合
+                continue
+            if exp == '':
+                continue
+            list.append(exp)
+    if logic.upper() == 'AND':
+        if has_false:
+            return False  # AND 列表含假 → 整树恒假
+        return '(' + f' {logic} '.join(list) + ')' if len(list) > 0 else ''
+    # OR：求值假项对 OR 无贡献，剔除后聚合；剔空（全假）→ 恒假
+    if len(list) == 0:
+        return False if has_false else ''
+    return '(' + f' {logic} '.join(list) + ')'
+# ---- 旧代码注释保留（P0-1 前原实现，禁止删除）----
+# def transTreeToWhere(session: SessionDep, current_user: CurrentUser, tree: any, ds: CoreDatasource) -> str | None:
+#     if tree is None:
+#         return None
+#     logic = tree['logic']
+#     # Validate the logic operator to prevent injection via this field
+#     if logic.upper() not in _VALID_LOGIC_OPS:
+#         return None
+#
+#     items = tree['items']
+#     list: List[str] = []
+#     if items is not None:
+#         for item in items:
+#             exp: str = None
+#             if item['type'] == 'item':
+#                 exp = transTreeItem(session, current_user, item, ds)
+#             elif item['type'] == 'tree':
+#                 exp = transTreeToWhere(session, current_user, item['sub_tree'], ds)
+#
+#             if exp is not None:
+#                 list.append(exp)
+#     return '(' + f' {logic} '.join(list) + ')' if len(list) > 0 else None
+# ========= 【改造标记 P0-1】↑ transTreeToWhere 三值聚合结束 =========
 
 
-def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds: CoreDatasource) -> str | None:
+# ========= 【改造标记 P0-1】↓ transTreeItem 三态化（被替换：旧签名 def transTreeItem(...) -> str | None，旧各分支 return None 静默跳过） =========
+def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds: CoreDatasource) -> str | bool | None:
+    """单条件项 → 三态：str=正常条件、False=求值恒假（deny）、None=引用失效（fault）。
+
+    P0-1 第三层修复分流依据（§7.2 拍板）：
+    - 求值假（用户无该变量/值交集空/区间超限）→ False → verdict 'deny'，「无权限查看该数据」不告警；
+    - 引用失效（字段/系统变量不存在、variable_id 缺）→ None → verdict 'fault'，拒答 + 管理员告警。
+    """
     res: str = None
     field = session.query(CoreField).filter(CoreField.id == int(item['field_id'])).first()
     if field is None:
-        return None
+        return None  # 字段引用失效（配置故障 → fault）
 
     db = DB.get_db(ds.type)
     whereName = db.prefix + field.field_name + db.suffix
@@ -93,7 +185,7 @@ def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds
             if variable_id is not None:
                 sys_variable = session.query(SystemVariable).filter(SystemVariable.id == variable_id).first()
                 if sys_variable is None:
-                    return None
+                    return None  # 系统变量引用失效（配置故障 → fault）
 
                 # do inner system variable
                 if sys_variable.type == 'system':
@@ -103,7 +195,7 @@ def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds
                     user_variables = current_user.system_variables
                     if user_variables is None or len(user_variables) == 0 or not userHaveVariable(user_variables,
                                                                                                   sys_variable):
-                        return None
+                        return False  # 用户无该变量分配 → 规则求值恒假（deny）；旧值 return None（静默跳过）
                     else:
                         # get user variable
                         u_variable = None
@@ -112,7 +204,7 @@ def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds
                                 u_variable = u
                                 break
                         if u_variable is None:
-                            return None
+                            return False  # 求值恒假（deny）；旧值 return None（静默跳过）
 
                         # check value
                         values = u_variable.get('variableValues')
@@ -120,20 +212,20 @@ def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds
                             set_sys = set(sys_variable.value)
                             values = [x for x in values if x in set_sys]
                             if values is None or len(values) == 0:
-                                return None
+                                return False  # 值交集空 → 求值恒假（deny）；旧值 return None（静默跳过）
                         elif sys_variable.var_type == 'number':
                             if (sys_variable.value[0] is not None and values[0] < sys_variable.value[0]) or (
                                     sys_variable.value[1] is not None and values[0] > sys_variable.value[1]):
-                                return None
+                                return False  # 区间超限 → 求值恒假（deny）；旧值 return None（静默跳过）
                         elif sys_variable.var_type == 'datetime':
                             if (sys_variable.value[0] is not None and values[0] < sys_variable.value[0]) or (
                                     sys_variable.value[1] is not None and values[0] > sys_variable.value[1]):
-                                return None
+                                return False  # 区间超限 → 求值恒假（deny）；旧值 return None（静默跳过）
                         elif sys_variable.var_type == 'kv':
                             key_set = set(values)
                             values = [item["value"] for item in sys_variable.value if item["value"] in key_set]
                             if values is None or len(values) == 0:
-                                return None
+                                return False  # 值交集空 → 求值恒假（deny）；旧值 return None（静默跳过）
 
                         # build exp
                         whereValue = ''
@@ -169,7 +261,7 @@ def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds
 
                         res = whereName + whereTerm + whereValue
             else:
-                return None
+                return None  # variable_id 缺失（配置故障 → fault）
         else:
             value = item['value']
             whereValue = ''
@@ -206,6 +298,7 @@ def transTreeItem(session: SessionDep, current_user: CurrentUser, item: Dict, ds
 
             res = whereName + whereTerm + whereValue
     return res
+# ========= 【改造标记 P0-1】↑ transTreeItem 三态化结束 =========
 
 
 def transFilterTerm(term: str) -> str:

@@ -49,7 +49,7 @@ from apps.custom_prompt.models.custom_prompt_model import CustomPromptTypeEnum
 from apps.data_training.curd.data_training import get_training_template, to_xml_string as data_training_to_xml
 from apps.datasource.crud.datasource import get_table_schema, get_tables_sample_data
 from apps.datasource.crud.schema_doc import select_schema_doc_tables
-from apps.datasource.crud.permission import get_row_permission_filters, is_normal_user
+from apps.datasource.crud.permission import check_column_permission, get_row_permission_filters, is_normal_user
 from apps.datasource.embedding.ds_embedding import get_ds_embedding
 from apps.datasource.models.datasource import CoreDatasource
 from apps.db.db import exec_sql, get_version, check_connection, get_sqlglot_dialect
@@ -79,6 +79,7 @@ from common.utils.utils import SQLBotLogUtil, extract_nested_json, prepare_for_o
 # ========= 【改造标记 TRUST-VALIDATE】↓ 可信校验层薄插桩导入（G1：实现落 common/utils 独立模块） =========
 from common.utils.metric_validator import check_metric_rule_violations
 from common.utils.result_validator import validate_query_result
+from common.utils.row_permission_inject import inject_row_permission
 # ========= 【改造标记 TRUST-VALIDATE】↑ 导入结束 =========
 # ========= 【改造标记 QUERY-PLAN】↓ Query Plan 语义解析层薄插桩导入（G1：llm.py 只加调用，实现落独立模块） =========
 from apps.chat.task.calc_engine import build_rule_chart, compute as calc_compute
@@ -801,7 +802,7 @@ class LLMService:
                         current_user=self.current_user,
                         ds=self.ds,
                         question=self.chat_question.question,
-                        embedding=False,
+                        embedding=False,  # 语义文档层已收敛，跳过ddl embedding召回
                         table_list=doc_tables)
             if not tables:
                 # 回退原路径：开关关 / 无文档 / 文档表全部失效（不在已勾选表集合）
@@ -1260,6 +1261,27 @@ class LLMService:
         result_dict['sqlbot_temp_sql_text'] = temp_sql_text
         return result_dict
 
+    # ========= 【改造标记 P0-1-A1】↓ 问题27 方案 A1：op5（GENERATE_SQL_WITH_PERMISSIONS）日志登记 helper（2026-11-19 拍板；对齐旧链 build_table_filter L1272/L1297 的 start_log/end_log 副作用；成功/拒绝/故障路径共用） =========
+    def _log_row_permission(self, session: Session, verdict: str, tables, filters: list, sql: str = '') -> None:
+        _filters_text = json.dumps(filters, ensure_ascii=False) if filters else '[]'
+        messages = [
+            {'type': 'human', 'content': f'{self.chat_question.question}\n'
+                                          f'[行权限] verdict={verdict} tables={",".join(sorted(tables))} filters={_filters_text}'},
+            {'type': 'ai', 'content': sql if sql else f'[行权限] {verdict}（未注入 SQL）'},
+        ]
+        self.current_logs[OperationEnum.GENERATE_SQL_WITH_PERMISSIONS] = start_log(
+            session=session,
+            ai_modal_id=self.chat_question.ai_modal_id,
+            ai_modal_name=self.chat_question.ai_modal_name,
+            operate=OperationEnum.GENERATE_SQL_WITH_PERMISSIONS,
+            record_id=self.record.id,
+            full_message=messages)
+        self.current_logs[OperationEnum.GENERATE_SQL_WITH_PERMISSIONS] = end_log(
+            session=session,
+            log=self.current_logs[OperationEnum.GENERATE_SQL_WITH_PERMISSIONS],
+            full_message=messages, reasoning_content='', token_usage={})
+    # ========= 【改造标记 P0-1-A1】↑ 结束 =========
+
     def build_table_filter(self, session: Session, sql: str, filters: list):
         filter = json.dumps(filters, ensure_ascii=False)
         self.chat_question.sql = sql
@@ -1309,12 +1331,19 @@ class LLMService:
         SQLBotLogUtil.info(full_filter_text)
         return full_filter_text
 
+    # ========= 【改造标记 P0-1】↓ generate_filter 废弃标注（主链路改走 inject_row_permission；函数体保留供回溯） =========
     def generate_filter(self, _session: Session, sql: str, tables: List):
-        filters = get_row_permission_filters(session=_session, current_user=self.current_user, ds=self.ds,
-                                             tables=tables)
+        # 【改造标记 P0-1】已废弃：主链路改走 inject_row_permission 确定性 AST 注入（2026-11-13 拍板方案 B）。
+        # 保留函数体供回溯；generate_assistant_filter 仍经 build_table_filter 走 LLM 改写（方案 a：动态数据源不在本轮范围）。
+        # ---- 旧代码注释保留（P0-1 前原实现，禁止删除）----
+        # filters = get_row_permission_filters(session=_session, current_user=self.current_user, ds=self.ds,
+        #                                      tables=tables)
+        filters, _verdict = get_row_permission_filters(session=_session, current_user=self.current_user, ds=self.ds,
+                                                       tables=tables)
         if not filters:
             return None
         return self.build_table_filter(session=_session, sql=sql, filters=filters)
+    # ========= 【改造标记 P0-1】↑ generate_filter 废弃标注结束 =========
 
     def generate_assistant_filter(self, _session: Session, sql, tables: List):
         ds: AssistantOutDsSchema = self.ds
@@ -1746,6 +1775,9 @@ class LLMService:
             dynamic_sql_result = None
             sqlbot_temp_sql_text = None
             assistant_dynamic_sql = None
+            # ========= 【改造标记 COLUMN-PERM】↓ filters 初始化（函数级作用域：动态分支不走行权限 else，列校验调用点须可引用；2026-11-19） =========
+            filters = []
+            # ========= 【改造标记 COLUMN-PERM】↑ 结束 =========
             # row permission
 
             sql_operate = OperationEnum.GENERATE_SQL
@@ -1823,15 +1855,63 @@ class LLMService:
                     self._row_guard = bool(dynamic_sql_result and sqlbot_temp_sql_text)
                     # ========= 【改造标记 CALC-ENGINE】↑ =========
                 else:
-                    sql_result = self.generate_filter(_session, sql, tables)  # maybe no sql and tables
+                    # ========= 【改造标记 P0-1】↓ 方案 B：确定性 AST 注入替代 LLM 行权限改写（2026-11-13 拍板） =========
+                    # ---- 旧代码注释保留（P0-1 前原实现，禁止删除）----
+                    # sql_result = self.generate_filter(_session, sql, tables)  # maybe no sql and tables
                     # ========= 【改造标记 CALC-ENGINE】↓ 行权限改写生效（非空=SQL 被注入权限条件）→ 前期子查询回退 =========
-                    self._row_guard = bool(sql_result)
+                    # self._row_guard = bool(sql_result)
                     # ========= 【改造标记 CALC-ENGINE】↑ =========
+                    # 按 SQL 实际引用表取规则（actual_tables，非 AI 返回的 tables——LLM 漏表不再漏权限）。
+                    filters, perm_verdict = get_row_permission_filters(
+                        session=_session, current_user=self.current_user, ds=self.ds,
+                        tables=list(actual_tables))
+                    if perm_verdict == 'deny':
+                        # 规则求值恒假：正常拒绝（§7.2 分流），不告警
+                        # ========= 【改造标记 P0-1-A1】↓ 问题27 遗漏③：拒绝路径补 op5 日志（对齐旧链 start_log 先于改写、失败时卡仍在的行为） =========
+                        self._log_row_permission(session=_session, verdict=perm_verdict,
+                                                  tables=actual_tables, filters=[])
+                        # ========= 【改造标记 P0-1-A1】↑ 结束 =========
+                        raise SingleMessageError('无权限查看该数据')
+                    if perm_verdict == 'fault':
+                        # 规则引用失效：故障拒答 + 管理员告警（fail-closed，不回退原 SQL；v1.2 #14 已修订）
+                        SQLBotLogUtil.error(f'[ROW-PERMISSION] rule evaluation fault (fail-closed), '
+                                            f'tables={sorted(actual_tables)}')
+                        # ========= 【改造标记 P0-1-A1】↓ 问题27 遗漏③：故障路径补 op5 日志 =========
+                        self._log_row_permission(session=_session, verdict=perm_verdict,
+                                                  tables=actual_tables, filters=[])
+                        # ========= 【改造标记 P0-1-A1】↑ 结束 =========
+                        raise SingleMessageError('校验暂时失败，请稍后重试')
+                    if filters:
+                        sql_result, inject_err = inject_row_permission(sql=sql, filters=filters,
+                                                                       ds_type=self.ds.type)
+                        if inject_err:
+                            SQLBotLogUtil.error(f'[ROW-PERMISSION] inject failed: {inject_err} (fail-closed), '
+                                                f'sql={sql}')
+                            # ========= 【改造标记 P0-1-A1】↓ 问题27 遗漏③：注入失败路径补 op5 日志 =========
+                            self._log_row_permission(session=_session, verdict='inject_err',
+                                                      tables=actual_tables, filters=filters)
+                            # ========= 【改造标记 P0-1-A1】↑ 结束 =========
+                            raise SingleMessageError('校验暂时失败，请稍后重试')
+                        # ========= 【改造标记 P0-1-A1】↓ 问题27 遗漏④：chat_question.filter 副作用补齐（旧 build_table_filter L1265-1267，2026-11-19） =========
+                        self.chat_question.filter = json.dumps(filters, ensure_ascii=False)
+                        # ========= 【改造标记 P0-1-A1】↑ 结束 =========
+                        # ========= 【改造标记 CALC-ENGINE】↓ 行权限注入生效（SQL 被注入权限条件）→ 前期子查询回退 =========
+                        self._row_guard = bool(sql_result)
+                        # ========= 【改造标记 CALC-ENGINE】↑ =========
+                    # ========= 【改造标记 P0-1】↑ =========
 
+                # ========= 【改造标记 P0-1-A1】↓ 问题27 方案 A1 主体：补 op5 日志 + res 包 answer JSON 走原 check_save_sql（2026-11-19 拍板） =========
                 if sql_result:
                     SQLBotLogUtil.info(sql_result)
                     sql_operate = OperationEnum.GENERATE_SQL_WITH_PERMISSIONS
-                    sql = self.check_save_sql(session=_session, res=sql_result, operate=sql_operate)
+                    # ---- 旧代码注释保留（A1 前原实现，禁止删除）----
+                    # sql = self.check_save_sql(session=_session, res=sql_result, operate=sql_operate)
+                    self._log_row_permission(session=_session, verdict='ok',
+                                              tables=actual_tables, filters=filters, sql=sql_result)
+                    # res 为注入后纯 SQL，与 check_sql 的 answer JSON 契约不兼容（问题27 第二层）——包 JSON 走原链
+                    _perm_answer = orjson.dumps({'success': True, 'sql': sql_result}).decode()
+                    sql = self.check_save_sql(session=_session, res=_perm_answer, operate=sql_operate)
+                # ========= 【改造标记 P0-1-A1】↑ 结束 =========
                 elif dynamic_sql_result and sqlbot_temp_sql_text:
                     sql_operate = OperationEnum.GENERATE_DYNAMIC_SQL
                     assistant_dynamic_sql = self.check_save_sql(session=_session, res=sqlbot_temp_sql_text,
@@ -1862,6 +1942,11 @@ class LLMService:
                                                                           subsql)
                 real_execute_sql = assistant_dynamic_sql
 
+            # ========= 【改造标记 COLUMN-PERM】↓ 方案 a：执行前列权限校验单点（fail-closed；对 real_execute_sql 覆盖 LLM/DSL/行权限注入/动态改写四轨 + 只生成模式；2026-11-19 拍板） =========
+            check_column_permission(session=_session, current_user=self.current_user, ds=self.ds,
+                                    sql=real_execute_sql, row_filters=filters)
+            # ========= 【改造标记 COLUMN-PERM】↑ 结束 =========
+
             if finish_step.value <= ChatFinishStep.GENERATE_SQL.value:
                 if in_chat:
                     yield 'data:' + orjson.dumps({'type': 'finish'}).decode() + '\n\n'
@@ -1878,11 +1963,11 @@ class LLMService:
                                                                    full_message={'sql': real_execute_sql,
                                                                                  'count': len(result.get('data'))})
 
-            # ========= 【改造标记 TRUST-VALIDATE】↓ 3-B 结果校验（log-only，开关 RESULT_VALIDATOR_ENABLED） =========
+            # ========= 【改造标记 TRUST-VALIDATE】↓ 3-B 结果校验（log-only，开关 RESULT_VALIDATOR_ENABLED；P0-2 双检 2026-11-13：原料位 stage=raw） =========
             validate_query_result(result=result,
                                   metric_candidates=getattr(self, '_metric_candidates', None),
-                                  sql=real_execute_sql, record_id=self.record.id)
-            # ========= 【改造标记 TRUST-VALIDATE】↑ 3-B 结果校验插桩结束 =========
+                                  sql=real_execute_sql, record_id=self.record.id, stage='raw')
+            # ========= 【改造标记 TRUST-VALIDATE】↑ 3-B 原料检结束 =========
 
             # ========= 【改造标记 CALC-ENGINE】↓ Phase 6 计算引擎插桩（3-B 后、DataFormat/save 前；开关关/无 plan/非支持 calculation → 零行为零日志） =========
             try:
@@ -1894,6 +1979,13 @@ class LLMService:
             _data = DataFormat.convert_large_numbers_in_object_array(result.get('data'))
             _data = DataFormat.normalize_qualified_sql_column_keys_in_object_array(_data)
             result["data"] = _data
+
+            # ========= 【改造标记 TRUST-VALIDATE】↓ 3-B 成品检（P0-2 拍板 2026-11-13：calc 接管成功 → 加检交付数据 stage=final；回退/未接管 → 数据未变、原料位已检同批，跳过去重；处置不变 log-only） =========
+            if getattr(self, '_calc_computed', False):
+                validate_query_result(result=result,
+                                      metric_candidates=getattr(self, '_metric_candidates', None),
+                                      sql=real_execute_sql, record_id=self.record.id, stage='final')
+            # ========= 【改造标记 TRUST-VALIDATE】↑ 3-B 成品检结束 =========
 
             self.save_sql_data(session=_session, data_obj=result)
             if in_chat:

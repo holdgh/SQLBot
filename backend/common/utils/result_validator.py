@@ -3,6 +3,10 @@
 
 开关 RESULT_VALIDATOR_ENABLED 开启后生效，检查后仍仅记告警日志不阻断（strict 后置未实现）。
 
+双检（P0-2 拍板 2026-11-13）：调用方在原料位（execute 后）与成品位（calc+normalize 后、save 前）
+各调一次，`stage` 区分——raw=引擎加工前数据、final=交付数据；成品位仅 calc 接管成功时调用
+（回退/未接管数据未变，原料位已检同批数据，跳过去重）。告警 payload 带 stage 供归因分层。
+
 L1 通用检查（与指标无关）：
 - 空结果 / 行数超限（RESULT_VALIDATOR_MAX_ROWS，可配）/ 全 NULL 列 / 数值量级超限（RESULT_VALIDATOR_MAX_VALUE，可配）；
 - 主键重复本期跳过：core_field 无主键元数据，无法可靠判定（进展文档已标注该边界）。
@@ -51,15 +55,18 @@ def _iter_field_values(data: list, field: str) -> Iterator[Any]:
 
 
 def validate_query_result(result: Optional[dict], metric_candidates: Optional[list] = None,
-                           sql: str = '', record_id: Any = None) -> list[dict]:
-    """结果校验入口：返回违规清单并逐条写告警日志；开关关/任何故障均不影响调用方主流程。"""
+                           sql: str = '', record_id: Any = None, stage: str = 'raw') -> list[dict]:
+    """结果校验入口：返回违规清单并逐条写告警日志；开关关/任何故障均不影响调用方主流程。
+
+    stage: 'raw'=原料位（execute 后）、'final'=成品位（calc 接管成功后的交付数据）——进告警 payload 供归因分层。
+    """
     violations: list[dict] = []
     if not settings.RESULT_VALIDATOR_ENABLED:
         return violations
     try:
         data = (result or {}).get('data') or []
         fields = [str(f).lower() for f in ((result or {}).get('fields') or [])]
-        base: dict[str, Any] = {'record_id': record_id, 'sql_head': (sql or '')[:500]}
+        base: dict[str, Any] = {'record_id': record_id, 'stage': stage, 'sql_head': (sql or '')[:500]}
 
         # ---- L1 通用检查 ----
         if not data:

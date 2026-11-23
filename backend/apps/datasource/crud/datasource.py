@@ -326,14 +326,30 @@ def preview(session: SessionDep, current_user: CurrentUser, id: int, data: Table
         f_list = get_column_permission_fields(session=session, current_user=current_user, table=data.table,
                                               fields=f_list, contain_rules=contain_rules)
 
-        # row permission tree
+        # ========= 【改造标记 P0-1】↓ 预览行权限 verdict 分流（deny/fault → 1=0 fail-closed，不再静默无 where） =========
+        # row permission tree (P0-1 第三层修复：verdict 分流，deny/fault → 1=0 fail-closed，不再静默无 where)
         where_str = ''
-        filter_mapping = get_row_permission_filters(session=session, current_user=current_user, ds=ds, tables=None,
-                                                    single_table=data.table)
-        if filter_mapping:
+        filter_mapping, perm_verdict = get_row_permission_filters(session=session, current_user=current_user, ds=ds,
+                                                                  tables=None, single_table=data.table)
+        if perm_verdict in ('deny', 'fault'):
+            if perm_verdict == 'fault':
+                SQLBotLogUtil.error(f'[ROW-PERMISSION] preview rule fault (fail-closed), '
+                                    f'table={data.table.table_name}')
+            where_str = '1 = 0'
+        elif filter_mapping:
             mapping_dict = filter_mapping[0]
             where_str = mapping_dict.get('filter')
         where = (' where ' + where_str) if where_str is not None and where_str != '' else ''
+        # ---- 旧代码注释保留（P0-1 前原实现，禁止删除）----
+        # # row permission tree
+        # where_str = ''
+        # filter_mapping = get_row_permission_filters(session=session, current_user=current_user, ds=ds, tables=None,
+        #                                             single_table=data.table)
+        # if filter_mapping:
+        #     mapping_dict = filter_mapping[0]
+        #     where_str = mapping_dict.get('filter')
+        # where = (' where ' + where_str) if where_str is not None and where_str != '' else ''
+        # ========= 【改造标记 P0-1】↑ 预览 verdict 分流结束 =========
 
     fields = [f.field_name for f in f_list]
     if fields is None or len(fields) == 0:
@@ -443,8 +459,12 @@ def get_table_obj_by_ds(session: SessionDep, current_user: CurrentUser, ds: Core
     return _list
 
 
-def get_table_sample_data(ds: CoreDatasource, table_name: str, fields: list) -> str:
-    """Get 3 sample rows from a table in JSON format to help AI understand the data"""
+# ========= 【改造标记 P0-1】↓ get_table_sample_data 行权限 where 注入（拍板 a：与主链路同包） =========
+def get_table_sample_data(ds: CoreDatasource, table_name: str, fields: list, where_str: str = '') -> str:
+    """Get 3 sample rows from a table in JSON format to help AI understand the data
+
+    where_str: 行权限条件片段（P0-1 拍板 a：sample 与主链路同包注入；空=不过滤，治理脚本等场景默认兼容）。
+    """
     if not fields:
         return ""
 
@@ -459,19 +479,23 @@ def get_table_sample_data(ds: CoreDatasource, table_name: str, fields: list) -> 
         field_name = f"{prefix}{field.field_name}{suffix}"
         field_names.append(field_name)
 
+    perm_where = f" WHERE {where_str}" if where_str else ""
+
     # Build LIMIT query based on database type
     if equals_ignore_case(ds.type, "sqlServer"):
-        query = f"SELECT TOP 3 {','.join(field_names)} FROM {prefix}{table_name}{suffix}"
+        query = f"SELECT TOP 3 {','.join(field_names)} FROM {prefix}{table_name}{suffix}{perm_where}"
     elif equals_ignore_case(ds.type, "ck"):
-        query = f"SELECT {','.join(field_names)} FROM {table_name} LIMIT 3"
+        query = f"SELECT {','.join(field_names)} FROM {table_name}{perm_where} LIMIT 3"
     elif equals_ignore_case(ds.type, "hive"):
-        query = f"SELECT {','.join(field_names)} FROM {table_name} LIMIT 3"
+        query = f"SELECT {','.join(field_names)} FROM {table_name}{perm_where} LIMIT 3"
     elif equals_ignore_case(ds.type, "oracle"):
-        query = f"SELECT {','.join(field_names)} FROM \"{table_name}\" WHERE ROWNUM <= 3"
+        _rownum_where = f"WHERE ({where_str}) AND ROWNUM <= 3" if where_str else "WHERE ROWNUM <= 3"
+        query = f"SELECT {','.join(field_names)} FROM \"{table_name}\" {_rownum_where}"
     elif equals_ignore_case(ds.type, "dm"):
-        query = f"SELECT {','.join(field_names)} FROM \"{table_name}\" WHERE ROWNUM <= 3"
+        _rownum_where = f"WHERE ({where_str}) AND ROWNUM <= 3" if where_str else "WHERE ROWNUM <= 3"
+        query = f"SELECT {','.join(field_names)} FROM \"{table_name}\" {_rownum_where}"
     else:
-        query = f"SELECT {','.join(field_names)} FROM {prefix}{table_name}{suffix} LIMIT 3"
+        query = f"SELECT {','.join(field_names)} FROM {prefix}{table_name}{suffix}{perm_where} LIMIT 3"
 
     try:
         result = exec_sql(ds=ds, sql=query, origin_column=True)
@@ -496,6 +520,23 @@ def get_table_sample_data(ds: CoreDatasource, table_name: str, fields: list) -> 
     except Exception:
         pass
     return ""
+# ---- 旧代码注释保留（P0-1 前原实现，禁止删除）----
+# def get_table_sample_data(ds: CoreDatasource, table_name: str, fields: list) -> str:
+#     """Get 3 sample rows from a table in JSON format to help AI understand the data"""
+#     # Build LIMIT query based on database type（旧段：无权限 where）
+#     if equals_ignore_case(ds.type, "sqlServer"):
+#         query = f"SELECT TOP 3 {','.join(field_names)} FROM {prefix}{table_name}{suffix}"
+#     elif equals_ignore_case(ds.type, "ck"):
+#         query = f"SELECT {','.join(field_names)} FROM {table_name} LIMIT 3"
+#     elif equals_ignore_case(ds.type, "hive"):
+#         query = f"SELECT {','.join(field_names)} FROM {table_name} LIMIT 3"
+#     elif equals_ignore_case(ds.type, "oracle"):
+#         query = f"SELECT {','.join(field_names)} FROM \"{table_name}\" WHERE ROWNUM <= 3"
+#     elif equals_ignore_case(ds.type, "dm"):
+#         query = f"SELECT {','.join(field_names)} FROM \"{table_name}\" WHERE ROWNUM <= 3"
+#     else:
+#         query = f"SELECT {','.join(field_names)} FROM {prefix}{table_name}{suffix} LIMIT 3"
+# ========= 【改造标记 P0-1】↑ get_table_sample_data 权限注入结束 =========
 
 
 def get_tables_sample_data(session: SessionDep, current_user: CurrentUser, ds: CoreDatasource,
@@ -510,7 +551,23 @@ def get_tables_sample_data(session: SessionDep, current_user: CurrentUser, ds: C
         if table_list is not None and obj.table.table_name not in table_list:
             continue
         if obj.fields:
-            sample = get_table_sample_data(ds, obj.table.table_name, obj.fields)
+            # ========= 【改造标记 P0-1】↓ sample 行权限过滤（拍板 a：与主链路同包；deny → 1=0 空样本、fault → 跳过该表 + 告警，均不阻断） =========
+            where_str = ''
+            if is_normal_user(current_user):
+                _filters, _verdict = get_row_permission_filters(session=session, current_user=current_user,
+                                                                ds=ds, single_table=obj.table)
+                if _verdict == 'fault':
+                    SQLBotLogUtil.error(f'[ROW-PERMISSION] sample rule fault (fail-closed), '
+                                        f'table={obj.table.table_name}')
+                    continue
+                if _verdict == 'deny':
+                    where_str = '1 = 0'
+                elif _filters:
+                    where_str = ' AND '.join(f['filter'] for f in _filters)
+            # ========= 【改造标记 P0-1】↑ =========
+            # ---- 旧代码注释保留（P0-1 前原实现，禁止删除）----
+            # sample = get_table_sample_data(ds, obj.table.table_name, obj.fields)
+            sample = get_table_sample_data(ds, obj.table.table_name, obj.fields, where_str)
             if sample:
                 sample_data_parts.append(f"# Table: {obj.table.table_name}\n{sample}")
     return "\n".join(sample_data_parts)
