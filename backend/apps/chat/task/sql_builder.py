@@ -34,6 +34,7 @@ from apps.metric.models.metric_model import (
     MetricDimensionRelation,
 )
 from common.core.config import settings
+from common.utils.time_window import _time_window_conditions
 from common.utils.utils import SQLBotLogUtil
 
 # 拍板①：首期可编译 query_type；calculation 必须 none（compare/rank/share/yoy/qoq 属 Phase 6 或无结构字段）
@@ -147,6 +148,12 @@ def _lit(v: Any) -> exp.Literal:
     if isinstance(v, bool):
         v = 'true' if v else 'false'
     return exp.Literal.string(str(v))
+
+
+# ========= 【改造标记 TIME-WINDOW-END】↓ 2026-11-30：_time_end_exclusive / _time_window_conditions 抽至 common.utils.time_window（消除循环导入），本文件顶部 import 复用 =========
+
+
+
 
 
 _DATE_RE = re.compile(r'\d{4}[-/]?\d{1,2}[-/]?\d{1,2}([ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?)?')
@@ -356,12 +363,9 @@ def _compile(plan: QueryPlan, service, session: Session, metrics: list,
         if plan.time_range is None:
             raise _Fallback('no_time_range')
         time_window = plan.time_range.current
-    conditions: list[exp.Condition] = [
-        exp.GTE(this=exp.column(metric0.time_field),
-                expression=_lit(time_window.start)),
-        exp.LTE(this=exp.column(metric0.time_field),
-                expression=_lit(time_window.end)),
-    ]
+    # ========= 【改造标记 TIME-WINDOW-END】↓ 2026-11-30：时间窗上界改半开区间（P2 修复，条件构造见 _time_window_conditions） =========
+    conditions: list[exp.Condition] = _time_window_conditions(metric0.time_field, time_window)
+    # ========= 【改造标记 TIME-WINDOW-END】↑ 结束 =========
     for item in plan.filters:
         column = _resolve_filter_column(item.field, table, session, dim_index)
         if column is None:

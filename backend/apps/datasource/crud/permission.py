@@ -1,20 +1,25 @@
 import json
 from typing import List, Optional
 
-import sqlglot
 from sqlalchemy import and_, cast, or_
-from sqlglot import exp
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlbot_xpack.permissions.api.permission import transRecord2DTO
 from sqlbot_xpack.permissions.models.ds_permission import DsPermission, PermissionDTO
 from sqlbot_xpack.permissions.models.ds_rules import DsRules
 
 from apps.datasource.crud.row_permission import transFilterTree
 from apps.datasource.models.datasource import CoreDatasource, CoreField, CoreTable
-from apps.db.db import get_sqlglot_dialect
 from common.core.deps import CurrentUser, SessionDep
 from common.error import SingleMessageError
+
+# ========= 【改造标记 COLUMN-PERM-ALIAS】↓ 2026-11-30：列引用/判定纯函数抽至 common.utils.sql_refs（消除循环导入），此处改为从新模块 import =========
+from common.utils.sql_refs import (
+    _filter_output_aliases,
+    extract_filter_columns,
+    extract_sql_column_refs,
+    judge_column_access,
+)
 from common.utils.utils import SQLBotLogUtil
-from sqlalchemy.dialects.postgresql import JSONB
 
 
 # ========= 【改造标记 P0-1】↓ get_row_permission_filters 返回 (filters, verdict)（fail-open → fail-closed） =========
@@ -150,90 +155,7 @@ def filter_list(list_a, list_b):
     return [a for a in list_a if not id_to_invalid.get(a.id, False)]
 
 
-# ========= 【改造标记 COLUMN-PERM】↓ 方案 a：问数链路列权限校验（2026-11-19 拍板：可访问语义、全树列引用、fail-closed、行列冲突文案分流；C 项配置侧事前校验另立问题 29 待排期） =========
-def extract_sql_column_refs(sql: str, ds_type: str = None) -> tuple:
-    """纯函数：全树提取 SQL 引用列名（lower）+ Star 限定符（lower，''=裸 *）+ 表名映射 {alias_lower: 原样表名}。
-
-    只认 Column 位置的 Star（`*`/`t.*`），COUNT(*) 等函数内 Star 不触发；
-    解析失败返回 (None, None, None) → 调用方 fail-closed 拒答。
-    """
-    dialect = get_sqlglot_dialect(ds_type)
-    try:
-        statements = sqlglot.parse(sql, dialect=dialect)
-    except Exception:  # noqa: BLE001
-        return None, None, None
-    cols: set = set()
-    star_quals: set = set()
-    alias_map: dict = {}
-    for stmt in statements:
-        if not stmt:
-            continue
-        for tbl in stmt.find_all(exp.Table):
-            if tbl.name:
-                alias_map.setdefault((tbl.alias or tbl.name).lower(), tbl.name)
-        for col in stmt.find_all(exp.Column):
-            if isinstance(col.this, exp.Star):
-                star_quals.add((col.table or '').lower() if col.table else '')
-            elif col.name:
-                cols.add(col.name.lower())
-        for star in stmt.find_all(exp.Star):
-            # 裸 * 的 parent 是 Select（不是 Column）；t.* 的 parent 是 Column；COUNT(*) 等函数内 Star 忽略
-            parent = star.parent
-            if isinstance(parent, exp.Select):
-                star_quals.add('')
-            elif isinstance(parent, exp.Column):
-                star_quals.add((parent.table or '').lower() if parent.table else '')
-    return cols, star_quals, alias_map
-
-
-def extract_filter_columns(row_filters: list | None, ds_type: str | None = None) -> set:
-    """纯函数：行权限 where 片段 → 引用列名（lower）；仅用于行列冲突识别（文案分流 + [CONFIG-CONFLICT] 日志），不参与拦截。
-
-    片段列名带方言引号（transTreeItem L167 `db.prefix+field_name+db.suffix`，MySQL=反引号）——必须按数据源方言 parse，
-    默认方言解析反引号失败会静默漏识别（2026-11-20 回归发现）。
-    """
-    dialect = get_sqlglot_dialect(ds_type)
-    cols: set = set()
-    for f in row_filters or []:
-        frag = f.get('filter') if isinstance(f, dict) else None
-        if not frag:
-            continue
-        try:
-            stmt = sqlglot.parse_one(f'SELECT 1 FROM _row_perm_x WHERE {frag}', dialect=dialect)
-            for col in stmt.find_all(exp.Column):
-                if col.name and not isinstance(col.this, exp.Star):
-                    cols.add(col.name.lower())
-        except Exception:  # noqa: BLE001
-            continue  # 片段解析失败：放弃该片段冲突识别（不影响拦截）
-    return cols
-
-
-def judge_column_access(refs: set, star_quals: set, alias_map: dict, table_access: dict) -> tuple:
-    """纯函数判定（可访问语义，全树列引用）。
-
-    table_access: {物理表名(原样): (allowed_lower:set, physical_lower:set)}
-    返回 (ok, denied_cols lower set)；无可校验表 → (True, set())。
-    - 普通列：列名 ∈ 全部可校验表允许列并集（列名归属简化为并集，同名跨表过宽边界已记录）；
-    - Star：限定表按 alias_map 归属（查无=CTE/动态 → fallback 全部可校验表）；裸 * → 全部可校验表；
-      该表 physical ⊄ allowed → 拒，被拒列 = physical - allowed。
-    """
-    if not table_access:
-        return True, set()
-    all_allowed: set = set()
-    for allowed, _physical in table_access.values():
-        all_allowed |= allowed
-    denied = set(refs or set()) - all_allowed
-    for qual in star_quals or set():
-        if qual:
-            mapped = alias_map.get(qual)
-            targets = [mapped] if mapped in table_access else list(table_access.keys())
-        else:
-            targets = list(table_access.keys())
-        for tname in targets:
-            allowed, physical = table_access[tname]
-            if not physical <= allowed:
-                denied |= (physical - allowed)
-    return (not denied), denied
+# ========= 【改造标记 COLUMN-PERM-ALIAS】↓ 2026-11-30：extract_sql_column_refs / extract_filter_columns / judge_column_access 三个纯函数已抽至 common.utils.sql_refs（消除循环导入），本文件改为顶部 import 复用 =========
 
 
 def check_column_permission(session: SessionDep, current_user: CurrentUser, ds: CoreDatasource,
@@ -248,7 +170,10 @@ def check_column_permission(session: SessionDep, current_user: CurrentUser, ds: 
     """
     if not is_normal_user(current_user):
         return
-    refs, star_quals, alias_map = extract_sql_column_refs(sql, ds_type=getattr(ds, 'type', None))
+    # ========= 【改造标记 COLUMN-PERM-ALIAS】↓ 2026-11-30：with_aliases 取 SELECT 输出别名 =========
+    refs, star_quals, alias_map, out_aliases = extract_sql_column_refs(
+        sql, ds_type=getattr(ds, 'type', None), with_aliases=True)
+    # ========= 【改造标记 COLUMN-PERM-ALIAS】↑ 结束 =========
     if refs is None:
         SQLBotLogUtil.error(f'[COLUMN-PERMISSION] sql parse failed (fail-closed), sql={sql}')
         raise SingleMessageError('SQL 无法解析，已拒绝执行')
@@ -271,6 +196,9 @@ def check_column_permission(session: SessionDep, current_user: CurrentUser, ds: 
         for f in all_fields:
             if f.field_name and f.custom_comment and f.field_name.lower() not in comment_map:
                 comment_map[f.field_name.lower()] = f.custom_comment.strip()
+    # ========= 【改造标记 COLUMN-PERM-ALIAS】↓ 2026-11-30：剔除 ORDER BY/GROUP BY 引用的 SELECT 输出别名（别名≠本次查询表物理列时） =========
+    refs, _ignored_aliases = _filter_output_aliases(refs, out_aliases, table_access)
+    # ========= 【改造标记 COLUMN-PERM-ALIAS】↑ 结束 =========
     ok, denied = judge_column_access(refs, star_quals, alias_map, table_access)
     if ok:
         return
