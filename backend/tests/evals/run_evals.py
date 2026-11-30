@@ -96,7 +96,8 @@ def fetch_evidence(record_id):
     try:
         rec = s.execute(sa_text(
             "select question, sql, error, finish, "
-            "left(coalesce(sql_exec_result,''),400) as sql_exec_result "
+            "left(coalesce(sql_exec_result,''),400) as sql_exec_result, "
+            "coalesce(data,'') as data "  # P1-3 真值比对数据源（执行结果 JSON，字段/行）
             "from chat_record where id = :i"), {'i': record_id}).mappings().first()
         plan, plan_status = None, 'absent'
         route, route_reason = None, None
@@ -126,10 +127,17 @@ def fetch_evidence(record_id):
                             route_reason = meta.get('reason', route_reason)
             elif op == OperationEnum.CALC_ENGINE.value and fm:
                 calc_snip = json.dumps(fm, ensure_ascii=False)[:400]
+        exec_data = None
+        if rec and rec['data']:
+            try:
+                exec_data = json.loads(rec['data'])
+            except Exception:  # noqa: BLE001
+                exec_data = None
         return {
             'sql': (rec['sql'] or '') if rec else '',
             'error': (rec['error'] or '') if rec else '',
             'exec_res': (rec['sql_exec_result'] or '') if rec else '',
+            'exec_data': exec_data,
             'plan': plan,
             'plan_status': plan_status,
             'route': route,
@@ -142,6 +150,117 @@ def fetch_evidence(record_id):
 
 def _dump(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, default=str)
+
+
+def _num(v):
+    """尝试解析为数值（评测归一）：数值直返；'394.58%'→3.9458；'0'→0；日期/文本→None。"""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    pct = s.endswith('%')
+    try:
+        f = float(s[:-1].strip() if pct else s)
+    except ValueError:
+        return None
+    return f / 100 if pct else f
+
+
+def _val_eq(got, want, tol=None) -> bool:
+    """单值比对（真值断言不绑定输出表示）：两边可归一为数值时按数值容差（默认 1e-6；百分比串与小数互通），
+    否则按字符串精确；None 显式相等。"""
+    if got is None or want is None:
+        return got is None and want is None
+    gw, ww = _num(got), _num(want)
+    if gw is not None and ww is not None:
+        return abs(gw - ww) <= (float(tol) if tol is not None else 1e-6)
+    if gw is not None or ww is not None:
+        return False
+    return str(got) == str(want)
+
+
+def _norm_values(exec_row):
+    """执行行 → 值列表（不依赖列名/列序：真值断言不对齐输出字段名）。"""
+    return list(exec_row.values()) if isinstance(exec_row, dict) else []
+
+
+def _row_contains(exec_values, want_vals, tol=None):
+    """多重集包含：want_vals 每个值都能在执行行值中匹配到一个未使用的值（数值容差）。多出的辅助列不影响。"""
+    pool = list(exec_values)
+    missing = []
+    for w in want_vals:
+        for i, g in enumerate(pool):
+            if _val_eq(g, w, tol):
+                pool.pop(i)
+                break
+        else:
+            missing.append(w)
+    return (not missing), missing
+
+
+def judge_expected(expected, exec_data):
+    """P1-3 阶段A 真值断言（拍板 2026-11-23 形态 c；2026-11-23 二次拍板：不绑定输出字段名/列序）。
+
+    kind=rows  行内容断言：行数相等；每行按**值集合包含**匹配（列名/列序无关），row_order=true 时行序敏感（排名/趋势）；
+    kind=key   大表/趋势关键点：row_count + first_row/last_row 值集合包含；
+    kind=manual 人工核（报告标注，不拦判定）。
+    数据缺失一律 False（fail-closed）。
+    """
+    kind = expected.get('kind')
+    if kind == 'manual':
+        return None, ['truth=manual(需人工核)']
+    # P1-3 T027：一题多解——options 中任一命中即通过（如「东南亚占比」A/B/C 三种口径）
+    if kind == 'any':
+        opts = expected.get('options') or []
+        if not opts:
+            return False, ['truth:expected.options missing']
+        fails = []
+        for i, opt in enumerate(opts):
+            t, n = judge_expected(opt, exec_data)
+            if t is True:
+                return True, [f'truth=any(option#{i}✓)'] + n
+            fails.append(f'opt#{i}:' + ';'.join(n))
+        return False, ['truth:any(none match)'] + [x[:160] for x in fails]
+    if not exec_data:
+        return False, ['truth:no exec data']
+    rows = exec_data.get('data') or []
+    tol = expected.get('tolerance')
+    if kind == 'rows':
+        want_rows = expected.get('rows')
+        if not isinstance(want_rows, list):
+            return False, ['truth:expected.rows missing']
+        if len(rows) != len(want_rows):
+            return False, [f'truth:row_count={len(rows)} want {len(want_rows)}']
+        if expected.get('row_order'):
+            for i, (got, want) in enumerate(zip(rows, want_rows, strict=False)):
+                ok, miss = _row_contains(_norm_values(got), want, tol)
+                if not ok:
+                    return False, [f'truth:row{i} missing {miss}']
+        else:
+            pool = list(rows)
+            for want in want_rows:
+                for i, got in enumerate(pool):
+                    ok, _ = _row_contains(_norm_values(got), want, tol)
+                    if ok:
+                        pool.pop(i)
+                        break
+                else:
+                    return False, [f'truth:no row matches {want}']
+        return True, [f'truth=rows({len(want_rows)}行✓)']
+    if kind == 'key':
+        rc = expected.get('row_count')
+        if rc is not None and len(rows) != int(rc):
+            return False, [f'truth:row_count={len(rows)} want {rc}']
+        if rows:
+            for label, want_key, got in (('first', 'first_row', rows[0]), ('last', 'last_row', rows[-1])):
+                want = expected.get(want_key)
+                if want is not None:
+                    ok, miss = _row_contains(_norm_values(got), want, tol)
+                    if not ok:
+                        return False, [f'truth:{label}_row missing {miss}']
+        return True, ['truth=key ✓']
+    return False, [f'truth:unknown kind={kind!r}']
 
 
 def judge(case, ev, runtime_err):
@@ -199,11 +318,16 @@ def judge(case, ev, runtime_err):
     elif assert_kind == 'sql':
         layers['sql'] = bool(sql)
 
+    # CLARIFY 阶段一（2026-11-30）：仅检测级；options 软校验（note 记录，不阻断 pass）
     if assert_kind == 'clarify':
-        nc = ((plan or {}).get('ambiguity') or {}).get('need_clarification')
+        amb = (plan or {}).get('ambiguity') or {}
+        nc = amb.get('need_clarification')
         layers['clarify'] = bool(nc)
+        opts = amb.get('options') or []
+        want = (case.get('expect') or {}).get('options_contains') or []
+        hit = (not want) or any(k in o for o in opts for k in want)
         conf = ((plan or {}).get('confidence') or {}).get('metric_confidence')
-        notes.append(f'need_clarification={nc} conf={conf}')
+        notes.append(f'need_clarification={nc} options={opts} options_hit={hit} conf={conf}')
     elif assert_kind == 'fallback':
         ok = ev['route'] not in ('dsl', 'dsl_compiled')
         layers['fallback'] = ok
@@ -227,7 +351,13 @@ def judge(case, ev, runtime_err):
     else:
         passed = False
         notes.append(f'unknown assert={assert_kind}')
-    return bool(passed), layers, notes
+
+    # P1-3 阶段A：真值断言并入 pass（有 expected 才参与；manual=None 不拦）
+    truth = None
+    if case.get('expected'):
+        truth, tnotes = judge_expected(case['expected'], ev.get('exec_data'))
+        notes.extend(tnotes)
+    return bool(passed and truth is not False), layers, notes, truth
 
 
 def plan_status_is_failed(ev):
@@ -275,11 +405,12 @@ async def run_all(cases, repeat, datasource_id):
             ev = fetch_evidence(rec_id) if rec_id else {
                 'sql': '', 'error': rerr or '', 'exec_res': '', 'plan': None,
                 'plan_status': 'absent', 'route': None, 'route_reason': None, 'calc': None}
-            passed, layers, notes = judge(case, ev, rerr)
+            passed, layers, notes, truth = judge(case, ev, rerr)
             results.append({
                 'id': case['id'], 'cat': case['cat'], 'assert': case['assert'],
                 'want_track': case.get('track'), 'attempt': attempt, 'ds': case_ds,
-                'record_id': rec_id, 'passed': passed, 'layers': layers,
+                'record_id': rec_id, 'passed': passed, 'layers': layers, 'truth': truth,
+                'regression': bool(case.get('regression')),
                 'track': track_of(ev), 'plan_status': ev['plan_status'],
                 'route_reason': ev['route_reason'], 'conf': _conf_of(ev),
                 'notes': notes, 'duration': round(dur, 1),
@@ -316,6 +447,16 @@ def write_report(results, cases, out_path):
         rs = by_cat[cat]
         p = sum(1 for x in rs if x['passed'])
         lines.append(f'| {cat} | {p}/{len(rs)} | {p / len(rs) * 100:.0f}% |')
+    # P1-3 阶段A：回归集/常规集分段（题集含 regression 标记时输出，门禁口径素材）
+    if any(r.get('regression') for r in results):
+        reg = [r for r in results if r.get('regression')]
+        nor = [r for r in results if not r.get('regression')]
+        lines += ['', '## 回归集 / 常规集', '', '| 集合 | 通过/总数 | 通过率 |', '| --- | --- | --- |']
+        for name, rs in (('回归集', reg), ('常规集', nor)):
+            if rs:
+                p = sum(1 for x in rs if x['passed'])
+                lines.append(f'| {name} | {p}/{len(rs)} | {p / len(rs) * 100:.1f}% |')
+        lines += ['', '> 回归集=历史缺陷实证题（regression 标记），任一 FAIL 即防反弹网告警。']
     lines += ['', '## 断言类型', '', '| assert | 通过/总数 |', '| --- | --- |']
     for k in sorted(by_assert):
         rs = by_assert[k]
@@ -325,11 +466,12 @@ def write_report(results, cases, out_path):
     for k in sorted(by_track):
         lines.append(f'| {k} | {len(by_track[k])} |')
     lines += ['', '## 明细', '',
-              '| id | 结果 | ds | assert | 期望轨 | 实际轨 | conf | record | 耗时 | 备注 |',
-              '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+              '| id | 结果 | ds | assert | 真值 | 期望轨 | 实际轨 | conf | record | 耗时 | 备注 |',
+              '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
     for r in results:
+        truth_s = {True: '✅', False: '❌', None: '—'}[r.get('truth')]
         lines.append(
-            f"| {r['id']} | {'✅' if r['passed'] else '❌'} | {r.get('ds', 1)} | {r['assert']} | "
+            f"| {r['id']} | {'✅' if r['passed'] else '❌'} | {r.get('ds', 1)} | {r['assert']} | {truth_s} | "
             f"{r['want_track']} | {r['track']} | {r['conf']} | {r['record_id']} | "
             f"{r['duration']}s | {'; '.join(r['notes'])[:180]} |")
     fails = [r for r in results if not r['passed']]
@@ -343,6 +485,73 @@ def write_report(results, cases, out_path):
     return passed, total
 
 
+def _suggest_kind(case, exec_data):
+    """候选清单「建议 kind」列（仅参考，最终以人工审核为准）。
+    新语义（2026-11-23 二次拍板）：rows=行内容断言（不绑列名/列序）、key=趋势/大表关键点、manual=人工核。"""
+    if case['assert'] in ('clarify', 'fallback', 'no_plan'):
+        return 'manual'
+    if not exec_data or not exec_data.get('data'):
+        return '—（无历史执行结果）'
+    rows = exec_data.get('data') or []
+    if len(rows) > 50:
+        return f'key（{len(rows)}行 趋势/大表：首末关键点+行数）'
+    if len(rows) > 1:
+        return 'rows（多行；排名/月度topN 若行序有意义加 row_order=true）'
+    return 'rows（单行）'
+
+
+def export_candidates(cases):
+    """P1-3 阶段A3：从历史 chat_record 取最近一次执行结果 → 真值候选审核清单（零跑批成本）。"""
+    out = Path(__file__).with_name(f'candidates_{datetime.now():%Y%m%d_%H%M}.md')
+    lines = ['# 真值候选审核清单（P1-3 阶段A3 · 候选+人工审核模式）', '',
+             f'> 生成时间 {datetime.now():%Y-%m-%d %H:%M}｜题数 {len(cases)}｜'
+             '请逐题确认「建议 kind」与真值数值，回填交助手合入 cases.jsonl expected 字段。', '']
+    no_hist = []
+    for c in cases:
+        s = SessionLocal()
+        try:
+            rec = s.execute(sa_text(
+                "select id, sql, data from chat_record where question = :q "
+                "and coalesce(data,'') <> '' order by id desc limit 1"),
+                {'q': c['q']}).mappings().first()
+        finally:
+            s.close()
+        if not rec:
+            no_hist.append(c['id'])
+            lines += [f"## {c['id']}（{c['cat']}｜{c['assert']}）", '', f"- 问法：{c['q']}",
+                      '- **无历史执行结果**——需跑批后重新导出', '']
+            continue
+        try:
+            ed = json.loads(rec['data'])
+        except Exception:  # noqa: BLE001
+            ed = {}
+        rows = ed.get('data') or []
+        fields = ed.get('fields') or []
+        kind = _suggest_kind(c, ed)
+        cur = c.get('expected')
+        cur_s = json.dumps(cur, ensure_ascii=False) if cur else '（未回填）'
+        mark = '｜✅ 已回填' if cur else ''
+        lines += [f"## {c['id']}（{c['cat']}｜{c['assert']}｜建议 kind=`{kind}`{mark}）", '',
+                  f"- 问法：{c['q']}",
+                  f"- 历史 record：{rec['id']}",
+                  f"- 现状 expected：`{cur_s}`",
+                  f"- SQL：`{(rec['sql'] or '')[:300]}`",
+                  f"- 字段：{fields}",
+                  '- 结果行：']
+        for i, row in enumerate(rows[:10]):
+            lines.append(f'  - [{i}] {json.dumps(row, ensure_ascii=False)}')
+        if len(rows) > 10:
+            lines.append(f'  - …共 {len(rows)} 行')
+        if not rows:
+            lines.append('  - （空结果）')
+        lines.append('')
+    if no_hist:
+        lines += ['---', '', f'**无历史结果（{len(no_hist)} 题）**：' + '、'.join(no_hist), '']
+    out.write_text('\n'.join(lines), encoding='utf-8')
+    print(f'candidates -> {out}（无历史 {len(no_hist)} 题）')
+    return out
+
+
 def main_cli():
     ap = argparse.ArgumentParser(description='Phase 0 评测跑批')
     ap.add_argument('--id', nargs='*', help='只跑指定题号')
@@ -352,8 +561,15 @@ def main_cli():
                     help='Phase 7 双轨互补：llm=进程内关 DSL_COMPILE（纯 LLM 轨）；'
                          'dsl=进程内开 DSL_COMPILE（编译轨）；不传=按开关原值')
     ap.add_argument('--dry', action='store_true', help='只列题不执行')
+    ap.add_argument('--only-regression', action='store_true', help='P1-3 只跑回归集（regression 标记题）')
+    ap.add_argument('--export-candidates', action='store_true',
+                    help='P1-3 A3：从历史记录导出真值候选审核清单（不跑批）')
     ap.add_argument('--out', default=None, help='报告输出路径（默认 tests/evals/report_<ts>.md）')
     args = ap.parse_args()
+
+    if args.export_candidates:
+        export_candidates(load_cases(args.id))
+        return 0
 
     if args.force_track == 'llm':
         # 纯 LLM 轨：关 DSL_COMPILE（普通题早退回退 LLM）+ 关 CALC_ENGINE
@@ -367,6 +583,11 @@ def main_cli():
               f'CALC_ENGINE_ENABLED={settings.CALC_ENGINE_ENABLED}')
 
     cases = load_cases(args.id)
+    if args.only_regression:  # P1-3 回归层：--only-regression 快跑防反弹网
+        cases = [c for c in cases if c.get('regression')]
+        if not cases:
+            print('无 regression 标记题（先圈定回归集）')
+            return 1
     if not cases:
         print('无匹配题目')
         return 1

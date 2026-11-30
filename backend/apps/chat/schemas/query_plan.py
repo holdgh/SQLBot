@@ -98,6 +98,9 @@ class Ambiguity(BaseModel):
 
     need_clarification: bool = False
     reason: str = ''
+    # ========= 【改造标记 CLARIFY-阶段一】↓ 2026-11-30：候选口径/修正选项（阶段二消费；可选，不强制非空） =========
+    options: list[str] = Field(default_factory=list)
+    # ========= 【改造标记 CLARIFY-阶段一】↑ 结束 =========
 
     @model_validator(mode='after')
     def _reason_required(self) -> 'Ambiguity':

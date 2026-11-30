@@ -21,6 +21,7 @@ from apps.chat.schemas.query_plan import ConfidenceSignals, QueryPlan
 from common.core.config import settings
 from common.utils.utils import SQLBotLogUtil, extract_nested_json
 
+# ========= 【改造标记 CLARIFY-阶段一】↓ 2026-11-30：ambiguity 增 options + 口径多义/矛盾触发规则 =========
 QUERY_PLAN_SYSTEM_PROMPT = """你是查询理解器：把用户问题解析为 Query Plan。只输出一个 JSON 对象，禁止任何其他文字。
 
 字段与规则：
@@ -32,14 +33,15 @@ QUERY_PLAN_SYSTEM_PROMPT = """你是查询理解器：把用户问题解析为 Q
 - calculation: {type: none|yoy|qoq|share|growth|rank, expr: 可选表达式描述}（share 需给分母说明）
 - sub_queries: 固定输出 []
 - confidence: {metric_confidence: 0~1 你对本次理解把握的自评分}
-- ambiguity: {need_clarification: true|false, reason: 需澄清时必填非空，否则空串}
+- ambiguity: {need_clarification: true|false, reason: 需澄清时必填非空，否则空串, options: 需澄清时给 2-4 个候选口径/修正短词，否则 []}
 
-歧义触发规则（need_clarification=true）：问题用词可指多个业务对象；时间范围无法从问题确定；参考指标有多个且语义接近无法判断用户要哪个。
+歧义触发规则（need_clarification=true）：问题用词可指多个业务对象；时间范围无法从问题确定；参考指标有多个且语义接近无法判断用户要哪个；指标口径多义（如「游客量」可指境外/省内外/合计）须给 options 列候选；题目自相矛盾（如「入境游客中的内地游客」）须标记并给 options 列修正候选。
 
 【一致性硬规则】（违反即为错误输出）：time_range.previous 非空时 query_type 必须为 compare；calculation.type 为 yoy/qoq/growth 时 query_type 必须为 compare 且 time_range 必须含 previous。
 
 【术语与业务规则强约束】输入若含 [术语]、[自定义提示词] 段：它们为优先信息，作用于 plan 所有相关字段，优先于你的常识推断——指标/维度名对齐术语规范称谓；集合词与业务概念按术语定义在 filters 展开为具体值；时间术语按定义展开 time_range；口径与计算语义落到 aggregation/calculation。自定义提示词中的业务规则（季度换算、当月累加、口径特例）必须反映到 time_range/calculation/filters。
 今天日期：{today}（用于推算时间窗起止）。"""
+# ========= 【改造标记 CLARIFY-阶段一】↑ 结束 =========
 
 
 def _collect_stream(res, token_usage: dict) -> tuple[str, str]:

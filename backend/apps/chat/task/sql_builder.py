@@ -154,6 +154,8 @@ _DATE_RE = re.compile(r'\d{4}[-/]?\d{1,2}[-/]?\d{1,2}([ T]\d{1,2}:\d{2}(:\d{2})?
 
 def _is_text_like_value(v: Any) -> bool:
     """B1（2026-10-27 拍板）：eq 该否编译为 LIKE 包含匹配的判定。
+    【改造标记 DSL-TEXT-EQ】2026-11-25 问题16 方案C 撤销 B1：本函数保留供回退参考，当前
+    未在 `_filter_condition` 使用（文本 eq 已一律等值）。
 
     数字 / 日期时间形态 / 布尔 → False（保持等号）；
     值内含 LIKE 通配符（% _ \\）→ False（回退精确等号，避免通配失控；
@@ -208,10 +210,13 @@ def _filter_condition(item: Any, column: str) -> exp.Condition | None:
     # 标量比较族
     if item.value is None or isinstance(item.value, (list, tuple)):
         return None
-    # B1（2026-10-27 拍板）：文本维度等值 → LIKE '%值%'（对齐 LLM 轨口径，吸收
-    # plan 字面量与库存值的措辞差，如 '黑龙江' → '黑龙江省'）；数值/日期保持等号
-    if op == 'eq' and _is_text_like_value(item.value):
-        return exp.Like(this=col, expression=exp.Literal.string(f'%{str(item.value)}%'))
+    # ========= 【改造标记 DSL-TEXT-EQ】↓ 文本等值改等号（问题16 方案C，2026-11-25） =========
+    # 撤销 B1（2026-10-27 拍板）：原「文本 eq → LIKE '%值%'」会误吞国家/地区名的属地
+    # （如 '英国' 命中 '开曼群岛(英国)' 等 → 数值偏大），且 LLM 轨实际为等值口径，B1 反致
+    # 双轨分叉。口语↔库存值差异（如 '黑龙江' vs '黑龙江省'）改由术语层维护；代码侧一律等值。
+    # if op == 'eq' and _is_text_like_value(item.value):
+    #     return exp.Like(this=col, expression=exp.Literal.string(f'%{str(item.value)}%'))
+    # ========= 【改造标记 DSL-TEXT-EQ】↑ 结束 =========
     rhs = _lit(item.value)
     return {'eq': exp.EQ, 'ne': exp.NEQ, 'gt': exp.GT, 'lt': exp.LT,
             'ge': exp.GTE, 'le': exp.LTE}[op](this=col, expression=rhs)
