@@ -171,3 +171,13 @@ class QueryPlan(BaseModel):
 
 
 QueryPlan.model_rebuild()
+
+
+# ========= 【改造标记 CLARIFY-RETRY】↓ 阶段一：问题25 重试后兜底保留首轮澄清信号（纯函数，可零 LLM 单测） =========
+def preserve_clarify(plan: QueryPlan, orig_ambiguity: Ambiguity) -> QueryPlan:
+    """首轮 need_clarification=true，若重试抹掉则回填首轮 ambiguity（阶段一信号不丢）；否则原样返回。"""
+    if (orig_ambiguity is not None and orig_ambiguity.need_clarification
+            and not plan.ambiguity.need_clarification):
+        return plan.model_copy(update={'ambiguity': orig_ambiguity})
+    return plan
+# ========= 【改造标记 CLARIFY-RETRY】↑ 结束 =========

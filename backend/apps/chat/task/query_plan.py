@@ -17,7 +17,7 @@ from apps.chat.models.chat_model import (
     OperationEnum,
     SystemPromptMessage,
 )
-from apps.chat.schemas.query_plan import ConfidenceSignals, QueryPlan
+from apps.chat.schemas.query_plan import ConfidenceSignals, QueryPlan, preserve_clarify
 from common.core.config import settings
 from common.utils.utils import SQLBotLogUtil, extract_nested_json
 
@@ -35,7 +35,7 @@ QUERY_PLAN_SYSTEM_PROMPT = """你是查询理解器：把用户问题解析为 Q
 - confidence: {metric_confidence: 0~1 你对本次理解把握的自评分}
 - ambiguity: {need_clarification: true|false, reason: 需澄清时必填非空，否则空串, options: 需澄清时给 2-4 个候选口径/修正短词，否则 []}
 
-歧义触发规则（need_clarification=true）：问题用词可指多个业务对象；时间范围无法从问题确定；参考指标有多个且语义接近无法判断用户要哪个；指标口径多义（如「游客量」可指境外/省内外/合计）须给 options 列候选；题目自相矛盾（如「入境游客中的内地游客」）须标记并给 options 列修正候选。
+歧义触发规则（need_clarification=true）：问题用词可指多个业务对象；时间范围无法从问题确定；参考指标有多个且语义接近无法判断用户要哪个；指标存在多个可解释口径且问题未限定，须给 options 列候选；题目条件自相矛盾，须标记并给 options 列修正候选。
 
 【一致性硬规则】（违反即为错误输出）：time_range.previous 非空时 query_type 必须为 compare；calculation.type 为 yoy/qoq/growth 时 query_type 必须为 compare 且 time_range 必须含 previous。
 
@@ -155,11 +155,18 @@ def build_query_plan(service, _session) -> QueryPlan | None:
         })
         # ========= 问题25 方案（2026-11-12 拍板）：一致性后校验 → 反馈式重生成 1 次 → 仍错告警放行 =========
         warnings = _validate_consistency(plan)
+        # ========= 【改造标记 CLARIFY-RETRY】↓ 记录首轮澄清信号（阶段一产物，重试后兜底回填） =========
+        orig_ambiguity = plan.ambiguity
+        # ========= 【改造标记 CLARIFY-RETRY】↑ 结束 =========
         if warnings:
             retry_messages = messages + [HumanPromptMessage(content=(
                 f'你上一次输出的 Query Plan：\n{full_text}\n\n'
                 f'存在以下问题：{"；".join(warnings)}。\n'
-                '请修正这些问题后重新输出完整的 Query Plan JSON（只输出 JSON）。'))]
+                '请修正这些问题后重新输出完整的 Query Plan JSON（只输出 JSON）。'
+                # ========= 【改造标记 CLARIFY-RETRY】↓ 重试保留澄清信号（通用表述，无业务词） =========
+                '若问题本身存在口径歧义或题目矛盾，请在修正后保留 need_clarification=true 并在 options 给出候选。'
+                # ========= 【改造标记 CLARIFY-RETRY】↑ 结束 =========
+            ))]
             try:
                 retry_text, retry_reasoning = _collect_stream(
                     service.llm.stream(retry_messages), token_usage)
@@ -173,6 +180,9 @@ def build_query_plan(service, _session) -> QueryPlan | None:
                         'signals': ConfidenceSignals(**retry_sig),
                     }),
                 })
+                # ========= 【改造标记 CLARIFY-RETRY】↓ 兜底：首轮已澄清、重试抹掉则回填（信号不丢） =========
+                plan = preserve_clarify(plan, orig_ambiguity)
+                # ========= 【改造标记 CLARIFY-RETRY】↑ 结束 =========
                 warnings = _validate_consistency(plan)  # 自愈→[]；仍错→新 warnings
                 full_text, reasoning = retry_text, retry_reasoning
             except Exception as e:  # noqa: BLE001  重试失败保持首次 plan+warnings，不阻断

@@ -411,6 +411,7 @@ async def run_all(cases, repeat, datasource_id):
                 'want_track': case.get('track'), 'attempt': attempt, 'ds': case_ds,
                 'record_id': rec_id, 'passed': passed, 'layers': layers, 'truth': truth,
                 'regression': bool(case.get('regression')),
+                'split': case.get('split') or 'tune',
                 'track': track_of(ev), 'plan_status': ev['plan_status'],
                 'route_reason': ev['route_reason'], 'conf': _conf_of(ev),
                 'notes': notes, 'duration': round(dur, 1),
@@ -428,7 +429,7 @@ def _conf_of(ev):
     return ((plan.get('confidence') or {}).get('metric_confidence'))
 
 
-def write_report(results, cases, out_path):
+def write_report(results, cases, out_path, aggregate_only=False):
     total = len(results)
     passed = sum(1 for r in results if r['passed'])
     by_cat, by_assert, by_track = {}, {}, {}
@@ -457,6 +458,22 @@ def write_report(results, cases, out_path):
                 p = sum(1 for x in rs if x['passed'])
                 lines.append(f'| {name} | {p}/{len(rs)} | {p / len(rs) * 100:.1f}% |')
         lines += ['', '> 回归集=历史缺陷实证题（regression 标记），任一 FAIL 即防反弹网告警。']
+    # P1-3 留出集 vs 调参集：泛化落差（§八）——split 标记存在时输出
+    if any(r.get('split') == 'holdout' for r in results):
+        tune = [r for r in results if r.get('split') == 'tune']
+        hold = [r for r in results if r.get('split') == 'holdout']
+        lines += ['', '## 留出集 / 调参集（泛化落差）', '', '| 集合 | 通过/总数 | 通过率 |', '| --- | --- | --- |']
+        for name, rs in (('调参集', tune), ('留出集', hold)):
+            if rs:
+                p = sum(1 for x in rs if x['passed'])
+                lines.append(f'| {name} | {p}/{len(rs)} | {p / len(rs) * 100:.1f}% |')
+        if tune and hold:
+            tp = sum(1 for x in tune if x['passed']) / len(tune) * 100
+            hp = sum(1 for x in hold if x['passed']) / len(hold) * 100
+            gap = tp - hp
+            tag = '无显著过拟合' if gap <= 10 else '⚠ 过拟合告警（人工审视）'
+            lines += ['', f'> 泛化落差 = 调参 {tp:.1f}% − 留出 {hp:.1f}% = **{gap:.1f}pp**'
+                      f'（≤10pp 视为无显著过拟合；>10pp 审视，见 §八）。判定：{tag}。']
     lines += ['', '## 断言类型', '', '| assert | 通过/总数 |', '| --- | --- |']
     for k in sorted(by_assert):
         rs = by_assert[k]
@@ -465,22 +482,23 @@ def write_report(results, cases, out_path):
     lines += ['', '## 实际轨道分布', '', '| track | 次数 |', '| --- | --- |']
     for k in sorted(by_track):
         lines.append(f'| {k} | {len(by_track[k])} |')
-    lines += ['', '## 明细', '',
-              '| id | 结果 | ds | assert | 真值 | 期望轨 | 实际轨 | conf | record | 耗时 | 备注 |',
-              '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
-    for r in results:
-        truth_s = {True: '✅', False: '❌', None: '—'}[r.get('truth')]
-        lines.append(
-            f"| {r['id']} | {'✅' if r['passed'] else '❌'} | {r.get('ds', 1)} | {r['assert']} | {truth_s} | "
-            f"{r['want_track']} | {r['track']} | {r['conf']} | {r['record_id']} | "
-            f"{r['duration']}s | {'; '.join(r['notes'])[:180]} |")
-    fails = [r for r in results if not r['passed']]
-    if fails:
-        lines += ['', '## 失败清单（含 SQL 头）', '']
-        for r in fails:
-            lines.append(f"- **{r['id']}** [{r['assert']}] {'; '.join(r['notes'])[:300]}")
-            if r['sql_head']:
-                lines.append(f"  - SQL: `{r['sql_head']}`")
+    if not aggregate_only:  # 留出集只出聚合：--aggregate-only 时不落逐题明细/失败清单（防调参污染，§八）
+        lines += ['', '## 明细', '',
+                  '| id | 结果 | ds | assert | 真值 | 期望轨 | 实际轨 | conf | record | 耗时 | 备注 |',
+                  '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |']
+        for r in results:
+            truth_s = {True: '✅', False: '❌', None: '—'}[r.get('truth')]
+            lines.append(
+                f"| {r['id']} | {'✅' if r['passed'] else '❌'} | {r.get('ds', 1)} | {r['assert']} | {truth_s} | "
+                f"{r['want_track']} | {r['track']} | {r['conf']} | {r['record_id']} | "
+                f"{r['duration']}s | {'; '.join(r['notes'])[:180]} |")
+        fails = [r for r in results if not r['passed']]
+        if fails:
+            lines += ['', '## 失败清单（含 SQL 头）', '']
+            for r in fails:
+                lines.append(f"- **{r['id']}** [{r['assert']}] {'; '.join(r['notes'])[:300]}")
+                if r['sql_head']:
+                    lines.append(f"  - SQL: `{r['sql_head']}`")
     out_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
     return passed, total
 
@@ -562,6 +580,10 @@ def main_cli():
                          'dsl=进程内开 DSL_COMPILE（编译轨）；不传=按开关原值')
     ap.add_argument('--dry', action='store_true', help='只列题不执行')
     ap.add_argument('--only-regression', action='store_true', help='P1-3 只跑回归集（regression 标记题）')
+    ap.add_argument('--split', choices=['all', 'tune', 'holdout'], default='all',
+                    help='P1-3 留出分层：all=全部；tune=调参集（缺省 split）；holdout=留出集')
+    ap.add_argument('--aggregate-only', action='store_true',
+                    help='P1-3 只出聚合指标（不落逐题明细，供留出集防污染）')
     ap.add_argument('--export-candidates', action='store_true',
                     help='P1-3 A3：从历史记录导出真值候选审核清单（不跑批）')
     ap.add_argument('--out', default=None, help='报告输出路径（默认 tests/evals/report_<ts>.md）')
@@ -588,10 +610,15 @@ def main_cli():
         if not cases:
             print('无 regression 标记题（先圈定回归集）')
             return 1
+    if args.split in ('tune', 'holdout'):  # P1-3 留出分层：缺省 split 视为 tune
+        cases = [c for c in cases if (c.get('split') or 'tune') == args.split]
+        if not cases:
+            print(f'无 split={args.split} 题目')
+            return 1
     if not cases:
         print('无匹配题目')
         return 1
-    print(f'loaded {len(cases)} cases (repeat={args.repeat})')
+    print(f'loaded {len(cases)} cases (repeat={args.repeat}, split={args.split})')
     if args.dry:
         for c in cases:
             print(f"{c['id']} [{c['assert']}] ds{c.get('datasource', args.datasource)} {c['q']}")
@@ -600,7 +627,7 @@ def main_cli():
     results = asyncio.run(run_all(cases, args.repeat, args.datasource))
     out = Path(args.out) if args.out else Path(__file__).with_name(
         f'report_{datetime.now():%Y%m%d_%H%M}.md')
-    passed, total = write_report(results, cases, out)
+    passed, total = write_report(results, cases, out, aggregate_only=args.aggregate_only)
     print(f'\nTOTAL {passed}/{total} = {passed / total * 100:.1f}%  report -> {out}')
     return 0 if passed == total else 2
 
